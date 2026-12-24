@@ -357,7 +357,7 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
     <button id="gpClose" type="button" aria-label="关闭手势面板">&#10005;</button></div>
   <p id="gpStatus"></p>
   <p id="gpGuide"></p>
-  <p class="gpTips">识别小技巧：手掌正对镜头，五指和手腕完整入画，手约占画面宽度的 20–35%；光线均匀、不要背光；动作放慢，别快速挥手。</p>
+  <p class="gpTips">玩法：<b>张开手掌</b> → 散开成颗粒星尘；<b>握拳</b> → 聚合成圣诞树；左右移动手旋转。识别小技巧：手掌正对镜头，五指和手腕完整入画，手约占画面宽度的 20–35%；光线均匀、不要背光；动作保持约半秒，别快速挥手。</p>
   <ul id="diagList">
     <li data-gate="secure" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">安全上下文</div><div class="dgDetail">待检测</div></div>
@@ -374,9 +374,15 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
     <li data-gate="model" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">手势识别模型</div><div class="dgDetail">等待视频流</div></div>
       <span class="dgBadge">未启动</span></li>
+    <li data-gate="engine" data-state="idle"><span class="dgDot"></span>
+      <div class="dgMain"><div class="dgName">识别引擎</div><div class="dgDetail">优先 MediaPipe Tasks Vision（直接识别张手 / 握拳）</div></div>
+      <span class="dgBadge">未启动</span></li>
     <li data-gate="landmarks" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">手部关键点</div><div class="dgDetail">等待模型启动</div></div>
       <span class="dgBadge">0</span></li>
+    <li data-gate="classify" data-state="idle"><span class="dgDot"></span>
+      <div class="dgMain"><div class="dgName">当前手势分类</div><div class="dgDetail">张开手掌散开成颗粒，握拳聚合成树</div></div>
+      <span class="dgBadge">未识别</span></li>
     <li data-gate="infer" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">推理回调</div><div class="dgDetail">等待模型回调</div></div>
       <span class="dgBadge">0 次</span></li>
@@ -1637,14 +1643,19 @@ function stopMusic() {
   }
 }
 
-/* ================= gesture control (MediaPipe Hands, on demand) ================= */
+/* ================= gesture control (Tasks Vision first, classic Hands fallback) =================
+   Open_Palm (张开手掌) -> scatter into particle stardust (formed = false)
+   Closed_Fist (握拳)   -> gather back into the tree   (formed = true) */
 var gesture = {
-  on: false, starting: false, hands: null, stream: null, token: 0,
+  on: false, starting: false, hands: null, recognizer: null, engine: null,
+  source: '', delegate: '', tasksError: '', stream: null, token: 0,
   rotVel: 0, pitchVel: 0, lastSwitch: 0, candidate: null, candidateCount: 0,
+  candidateSince: 0, latched: null, lostSince: 0, centerX: null, centerY: null,
   busy: false, failures: 0, complexity: 1, cdn: 0, lastError: '',
-  paused: false, resultsCount: 0, lastInferMs: null, lastSeenAt: 0,
+  paused: false, resultsCount: 0, lastInferMs: null, lastSeenAt: 0, lastTs: 0,
   lastSentTime: -1, lastTimeValue: -1, lastAdvanceAt: 0, frozen: false,
-  framePending: false, watchTimer: null, lastInferDiagAt: 0, nextFrameAt: 0
+  framePending: false, watchTimer: null, lastInferDiagAt: 0, nextFrameAt: 0,
+  diagKey: '', diagAt: 0
 };
 var btnGesture = $('btnGesture');
 var HAND_CONNECTIONS = [
@@ -1696,7 +1707,7 @@ function updateInferDiag(force) {
   gesture.lastInferDiagAt = now;
   setDiag('infer', gesture.resultsCount > 0 ? 'ok' : 'idle',
     gesture.resultsCount + ' 次',
-    'onResults 已回调 ' + gesture.resultsCount + ' 次' +
+    '推理已回调 ' + gesture.resultsCount + ' 次' +
     (gesture.lastInferMs == null ? '，最近推理耗时待测。'
       : '，最近一次推理耗时约 ' + Math.round(gesture.lastInferMs) + ' ms。'));
 }
@@ -1709,6 +1720,9 @@ function updateSeenDiag() {
 }
 function resetGestureStats() {
   gesture.resultsCount = 0; gesture.lastInferMs = null; gesture.lastSeenAt = 0;
+  gesture.candidate = null; gesture.candidateCount = 0; gesture.candidateSince = 0;
+  gesture.latched = null; gesture.lostSince = 0;
+  gesture.centerX = null; gesture.centerY = null; gesture.diagKey = '';
   gesture.lastSentTime = -1; gesture.lastTimeValue = -1;
   gesture.lastAdvanceAt = performance.now(); gesture.frozen = false;
   gesture.framePending = false; gesture.lastInferDiagAt = 0; gesture.nextFrameAt = 0;
@@ -1780,7 +1794,7 @@ function gestureErrorInfo(err) {
   };
   if (name === 'ModelError') return {
     status: '手势识别模型没能启动',
-    guide: '摄像头已授权，但识别模型没能启动（已尝试主备两条线路和轻量模型）。检查网络后点「重新申请摄像头」重试，或先开倾斜控制 / 用手指拖动旋转。'
+    guide: '摄像头已授权，但识别模型没能启动（已尝试 Tasks Vision 同源与 CDN、CPU 与 GPU，并切回经典版兜底，仍失败）。检查网络后点「重新申请摄像头」重试，或先开倾斜控制 / 用手指拖动旋转。'
   };
   return {
     status: '手势没能开启',
@@ -1797,6 +1811,11 @@ function cleanupGestureMedia() {
   video.srcObject = null;
   if (gesture.hands && gesture.hands.close) { try { gesture.hands.close(); } catch (e) {} }
   gesture.hands = null;
+  if (gesture.recognizer && gesture.recognizer.close) { try { gesture.recognizer.close(); } catch (e) {} }
+  gesture.recognizer = null;
+  gesture.engine = null; gesture.source = ''; gesture.delegate = '';
+  gesture.candidate = null; gesture.candidateCount = 0; gesture.latched = null;
+  gesture.centerX = null; gesture.centerY = null;
   gesture.rotVel = 0; gesture.pitchVel = 0;
   $('camWrap').classList.remove('show');
   drawSkeleton(null);
@@ -1814,8 +1833,10 @@ function failGesture(token, err) {
   if (gesture.lastError === 'NotAllowedError' || gesture.lastError === 'SecurityError')
     setDiag('perm', 'fail', 'denied · 已拒绝', '申请被拒绝。可能是 App 内嵌窗口未授予摄像头权限，建议改用系统浏览器打开本页。');
   else if (gesture.lastError === 'EnvironmentError') runPassiveDiag();
-  else if (gesture.lastError === 'ModelError')
-    setDiag('model', 'fail', '启动失败', '主备两条线路与轻量模型都试过了，仍未启动。检查网络后重新申请。');
+  else if (gesture.lastError === 'ModelError') {
+    setDiag('model', 'fail', '启动失败', 'Tasks Vision（同源 / CDN）与经典版兜底都试过了，仍未启动。检查网络后重新申请。');
+    setDiag('engine', 'fail', '启动失败', 'Tasks Vision 失败原因：' + (gesture.tasksError || '未知') + '；经典版兜底也未能启动。');
+  }
   else setDiag('stream', 'fail', '未出画', '视频流没能正常出画（' + gesture.lastError + '）。摄像头已释放，可重新申请。');
   var info = gestureErrorInfo(err);
   showGesturePanel(info.status, info.guide, { retry: true });
@@ -1847,6 +1868,153 @@ function waitForVideoFrames(video) {
     check();
   });
 }
+/* ---- MediaPipe Tasks Vision GestureRecognizer (primary engine) ----
+   Same-origin self-hosted files first (deployed alongside the page):
+     ./assets/tasks-vision/vision_bundle.mjs
+     ./assets/tasks-vision/wasm/…
+     ./models/gesture_recognizer.task
+   If any same-origin piece is missing, fall back to the pinned jsDelivr
+   build + the official Google-hosted model. CPU delegate first, GPU second.
+   The classic Hands engine below is only the last-resort fallback. */
+var TASKS_VERSION = '0.10.14';
+var TASKS_SOURCES = [
+  { id: 'same-origin', label: '同源自托管',
+    bundle: './assets/tasks-vision/vision_bundle.mjs',
+    wasm: './assets/tasks-vision/wasm',
+    model: './models/gesture_recognizer.task' },
+  { id: 'cdn', label: 'CDN（jsDelivr + Google 模型）',
+    bundle: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + TASKS_VERSION + '/vision_bundle.mjs',
+    wasm: 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@' + TASKS_VERSION + '/wasm',
+    model: 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task' }
+];
+function shortErr(err) {
+  var m = (err && (err.message || err.name)) || String(err || '未知错误');
+  return String(m).replace(/\s+/g, ' ').slice(0, 140);
+}
+/* HEAD preflight for same-origin files: if they are not deployed yet we skip
+   straight to CDN instead of logging failed module loads in the console. */
+function headOk(url) {
+  if (!window.fetch) return Promise.resolve(true);
+  return fetch(url, { method: 'HEAD', cache: 'no-store' }).then(function (r) {
+    return r.ok || r.status === 405 || r.status === 501;
+  }).catch(function () { return false; });
+}
+function withTimeout(promise, ms, onLate) {
+  return new Promise(function (resolve, reject) {
+    var done = false;
+    var timer = setTimeout(function () {
+      if (done) return;
+      done = true;
+      reject(namedError('ModelTimeoutError'));
+    }, ms);
+    promise.then(function (v) {
+      if (done) { if (onLate) onLate(v); return; }
+      done = true; clearTimeout(timer); resolve(v);
+    }, function (e) {
+      if (done) return;
+      done = true; clearTimeout(timer); reject(e);
+    });
+  });
+}
+function nextTimestamp() {
+  var ts = Math.floor(performance.now());
+  if (ts <= gesture.lastTs) ts = gesture.lastTs + 1;
+  gesture.lastTs = ts;
+  return ts;
+}
+function initTasksRecognizer(source, delegate) {
+  return import(source.bundle).then(function (mod) {
+    if (!mod || !mod.FilesetResolver || !mod.GestureRecognizer) throw namedError('ModelError');
+    return mod.FilesetResolver.forVisionTasks(source.wasm).then(function (vision) {
+      return mod.GestureRecognizer.createFromOptions(vision, {
+        baseOptions: { modelAssetPath: source.model, delegate: delegate },
+        runningMode: 'VIDEO',
+        numHands: 1,
+        minHandDetectionConfidence: 0.35,
+        minHandPresenceConfidence: 0.35,
+        minTrackingConfidence: 0.45
+      });
+    });
+  });
+}
+function tryInitTasks(token, video) {
+  var attempts = [];
+  TASKS_SOURCES.forEach(function (src) {
+    attempts.push({ source: src, delegate: 'CPU' });
+    attempts.push({ source: src, delegate: 'GPU' });
+  });
+  function attempt(i) {
+    if (token !== gesture.token) return Promise.resolve(null);
+    if (i >= attempts.length) return Promise.reject(namedError('ModelError'));
+    var a = attempts[i];
+    var preflight = (a.source.id === 'same-origin' && a.delegate === 'CPU')
+      ? Promise.all([
+          headOk(a.source.bundle),
+          headOk(a.source.wasm + '/vision_wasm_internal.js'),
+          headOk(a.source.model)
+        ]).then(function (oks) { return oks[0] && oks[1] && oks[2]; })
+      : Promise.resolve(true);
+    return preflight.then(function (present) {
+      if (token !== gesture.token) return null;
+      if (!present) {
+        gesture.tasksError = '同源资源未部署（assets/tasks-vision 或 models/gesture_recognizer.task 缺失），已回退 CDN';
+        /* Skip both same-origin delegates, go straight to CDN. */
+        return attempt(2);
+      }
+      setDiag('engine', 'pending', 'Tasks Vision',
+        '正在加载 Tasks Vision（' + a.source.label + ' · ' + a.delegate + '）…');
+      setDiag('model', 'pending', '加载中',
+        '正在加载手势模型 gesture_recognizer（' + a.source.label + ' · ' + a.delegate + '）…');
+      var created = null;
+      var creating = initTasksRecognizer(a.source, a.delegate).then(function (r) {
+        created = r;
+        return r;
+      });
+      return withTimeout(creating, 25000, function (late) {
+        try { late.close(); } catch (e) {}
+      }).then(function (recognizer) {
+        if (token !== gesture.token) { try { recognizer.close(); } catch (e) {} return null; }
+        /* Prove the delegate really runs on this device before committing. */
+        var t0 = performance.now();
+        var probe = recognizer.recognizeForVideo(video, nextTimestamp());
+        gesture.lastInferMs = performance.now() - t0;
+        gesture.recognizer = recognizer;
+        gesture.engine = 'tasks';
+        gesture.source = a.source.label;
+        gesture.delegate = a.delegate;
+        setDiag('engine', 'ok', 'Tasks Vision',
+          '当前引擎：MediaPipe Tasks Vision ' + TASKS_VERSION + ' · 资源来源：' +
+          a.source.label + ' · delegate：' + a.delegate + '。');
+        setDiag('model', 'ok', '已启动',
+          'GestureRecognizer 已启动（' + a.source.label + ' · ' + a.delegate +
+          '）。张开手掌散开成颗粒，握拳聚合成树。');
+        onTasksResult(probe);
+        return recognizer;
+      }).catch(function (err) {
+        if (created && gesture.recognizer !== created) {
+          try { created.close(); } catch (e) {}
+        }
+        if (token !== gesture.token) return null;
+        gesture.tasksError = a.source.label + ' · ' + a.delegate + ' 失败：' + shortErr(err);
+        return attempt(i + 1);
+      });
+    });
+  }
+  return attempt(0);
+}
+/* Tasks Vision first; classic Hands only when every Tasks attempt failed. */
+function tryInitGesture(token, video) {
+  return tryInitTasks(token, video).then(function (recognizer) {
+    if (recognizer || token !== gesture.token) return recognizer;
+    return null;
+  }).catch(function () {
+    if (token !== gesture.token) return null;
+    setDiag('engine', 'pending', '经典版兜底',
+      'Tasks Vision 全部失败（' + (gesture.tasksError || '未知原因') + '），正在切回经典版 MediaPipe Hands 兜底…');
+    setDiag('model', 'pending', '加载中', '正在加载经典版手势模型（兜底）…');
+    return tryInitHands(token, video);
+  });
+}
 var HANDS_CDNS = [
   'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/',
   'https://unpkg.com/@mediapipe/hands@0.4.1675469240/'
@@ -1873,10 +2041,10 @@ function initHands(complexity, cdnIndex) {
 }
 function tryInitHands(token, video) {
   var attempts = [
-    { cdn: 0, complexity: 1, label: '主线路 · 完整模型' },
-    { cdn: 1, complexity: 1, label: '备用线路 · 完整模型' },
-    { cdn: 0, complexity: 0, label: '主线路 · 轻量模型' },
-    { cdn: 1, complexity: 0, label: '备用线路 · 轻量模型' }
+    { cdn: 0, complexity: 1, label: '经典版 · 主线路 · 完整模型' },
+    { cdn: 1, complexity: 1, label: '经典版 · 备用线路 · 完整模型' },
+    { cdn: 0, complexity: 0, label: '经典版 · 主线路 · 轻量模型' },
+    { cdn: 1, complexity: 0, label: '经典版 · 备用线路 · 轻量模型' }
   ];
   function attempt(i) {
     if (token !== gesture.token) return Promise.resolve(null);
@@ -1889,7 +2057,14 @@ function tryInitHands(token, video) {
       return hands.send({ image: video }).then(function () {
         gesture.cdn = a.cdn;
         gesture.complexity = a.complexity;
-        setDiag('model', 'ok', '已启动', '识别模型已启动（' + a.label + '）。');
+        gesture.engine = 'classic';
+        gesture.source = a.label;
+        gesture.delegate = '';
+        setDiag('engine', 'pending', '经典版兜底',
+          '当前引擎：经典版 MediaPipe Hands（' + a.label + '）。Tasks Vision 失败原因：' +
+          (gesture.tasksError || '未知') + '。');
+        setDiag('model', 'ok', '已启动',
+          '经典版识别模型已启动（' + a.label + '）。张开手掌散开成颗粒，握拳聚合成树。');
         return hands;
       }, function () {
         try { hands.close(); } catch (e) {}
@@ -1921,12 +2096,16 @@ function beginGesture() {
   gesture.starting = true;
   gesture.failures = 0;
   gesture.complexity = 1;
+  gesture.engine = null; gesture.source = ''; gesture.delegate = '';
+  gesture.tasksError = ''; gesture.lastTs = 0;
   resetGestureStats();
   btnGesture.classList.add('on');
   var token = ++gesture.token;
   setDiag('stream', 'pending', '申请中', '正在向浏览器申请摄像头…');
+  setDiag('engine', 'idle', 'Tasks Vision', '视频流出画后加载 Tasks Vision（同源优先，失败回退 CDN，经典版最后兜底）。');
   setDiag('model', 'idle', '等待视频流', '视频流出画后自动加载识别模型。');
   setDiag('landmarks', 'idle', '0', '等待模型启动。');
+  setDiag('classify', 'idle', '未识别', '张开手掌散开成颗粒，握拳聚合成树。');
   showGesturePanel('正在申请摄像头权限…', '请在弹窗里点「允许」。若没有弹窗，多半是 App 内嵌窗口拦截了，诊断结果会写在下面。', { stop: true });
   gum.then(function (stream) {
     if (token !== gesture.token) {
@@ -1951,14 +2130,17 @@ function beginGesture() {
       setDiag('stream', 'ok', '正常出画',
         '视频流已出画' + (video.videoWidth ? ' · ' + video.videoWidth + '×' + video.videoHeight : '') + '。');
       $('camWrap').classList.add('show');
-      return tryInitHands(token, video);
+      return tryInitGesture(token, video);
     });
-  }).then(function (hands) {
-    if (!hands || token !== gesture.token) return;
+  }).then(function (engineReady) {
+    if (!engineReady || token !== gesture.token) return;
     gesture.on = true;
     gesture.starting = false;
     btnGesture.setAttribute('aria-pressed', 'true');
-    showGesturePanel('手势控制已启动', '张手散开，握拳聚合，移动手旋转。手掌正对镜头放进右上角引导框，五指手腕完整入画，关键点会变成 21。', { stop: true, autoHide: 3400 });
+    showGesturePanel('手势控制已启动',
+      (gesture.engine === 'tasks' ? 'Tasks Vision 已启动（' + gesture.source + '）。' : '经典版兜底已启动。') +
+      '张开手掌散开成颗粒星尘，握拳聚合成树，左右移动手旋转。手掌正对镜头放进右上角引导框，保持约半秒。',
+      { stop: true, autoHide: 4200 });
     gesture.lastAdvanceAt = performance.now();
     startFrameWatch(token);
     scheduleInference(token);
@@ -1971,7 +2153,9 @@ function openGesturePanel() {
   clearToast();
   runPassiveDiag();
   if (gesture.on) {
-    showGesturePanel('手势控制运行中', '张手散开，握拳聚合，移动手旋转。', { stop: true });
+    showGesturePanel('手势控制运行中',
+      (gesture.engine === 'tasks' ? '引擎：Tasks Vision（' + gesture.source + '）。' : '引擎：经典版兜底。') +
+      '张开手掌散开成颗粒，握拳聚合成树，左右移动手旋转。', { stop: true });
   } else if (gesture.starting) {
     showGesturePanel('正在启动手势…', '诊断进度见下方每一项。', { stop: true });
   } else {
@@ -1995,8 +2179,10 @@ function copyDiagReport() {
     diagLine('摄像头 API', 'api'),
     diagLine('浏览器摄像头权限', 'perm'),
     diagLine('视频流出画', 'stream'),
+    diagLine('识别引擎', 'engine'),
     diagLine('手势识别模型', 'model'),
     diagLine('手部关键点', 'landmarks'),
+    diagLine('当前手势分类', 'classify'),
     diagLine('推理回调', 'infer'),
     diagLine('最近成功识别', 'seen'),
     diagLine('视频帧推进', 'frame'),
@@ -2045,7 +2231,7 @@ document.addEventListener('visibilitychange', function () {
   }
 });
 window.addEventListener('pagehide', function () { stopGesture(false); });
-/* Single-flight inference: at most one hands.send() is ever in flight.
+/* Single-flight inference: at most one inference is ever in flight.
    Frames follow the camera via requestVideoFrameCallback where available,
    otherwise a throttled rAF check; the next frame is only sent after the
    previous send settles, and never for a frame already sent. Paused,
@@ -2070,20 +2256,71 @@ function scheduleInference(token) {
     requestAnimationFrame(tick);
   }
 }
+/* Tasks Vision runtime died mid-session: last-resort switch to classic.
+   The busy lock stays held while rebuilding so nothing sends to a
+   closed recognizer. */
+function rebuildClassic(token) {
+  var video = $('camVideo');
+  if (gesture.recognizer) { try { gesture.recognizer.close(); } catch (e) {} }
+  gesture.recognizer = null;
+  gesture.engine = null;
+  gesture.failures = 0;
+  setDiag('engine', 'pending', '经典版兜底',
+    'Tasks Vision 运行中连续失败（' + (gesture.tasksError || '未知原因') + '），正在切回经典版兜底…');
+  setDiag('model', 'pending', '重建中', '正在加载经典版手势模型（兜底）…');
+  tryInitHands(token, video).then(function (hands) {
+    if (token !== gesture.token) return;
+    if (!hands) { gesture.busy = false; failGesture(token, namedError('ModelError')); return; }
+    gesture.busy = false;
+    gesture.lastSentTime = -1;
+    showGesturePanel('已切换经典版兜底', '张开手掌散开成颗粒，握拳聚合成树，左右移动手旋转。', { autoHide: 2600 });
+    scheduleInference(token);
+  }).catch(function () {
+    gesture.busy = false;
+    failGesture(token, namedError('ModelError'));
+  });
+}
 function trySendFrame(token) {
   if (!gesture.on || token !== gesture.token) return;
   var video = $('camVideo');
+  var now = performance.now();
+  var engineReady = gesture.engine === 'tasks' ? !!gesture.recognizer : !!gesture.hands;
   if (document.hidden || gesture.paused || video.paused || gesture.busy ||
-      !gesture.hands || video.readyState < 2 ||
+      !engineReady || video.readyState < 2 ||
       video.currentTime === gesture.lastSentTime) {
-    gesture.nextFrameAt = performance.now() + 66;
+    gesture.nextFrameAt = now + 66;
     scheduleInference(token);
     return;
   }
+  if (now < gesture.nextFrameAt) { scheduleInference(token); return; }
   gesture.busy = true;
   gesture.lastSentTime = video.currentTime;
   var t0 = performance.now();
   /* Raw video goes to the model; only the preview is mirrored in CSS. */
+  if (gesture.engine === 'tasks') {
+    /* recognizeForVideo is synchronous: max concurrency 1 by construction,
+       throttled to ~14 FPS, monotonic timestamps. */
+    try {
+      var result = gesture.recognizer.recognizeForVideo(video, nextTimestamp());
+      gesture.lastInferMs = performance.now() - t0;
+      onTasksResult(result);
+      gesture.failures = 0;
+    } catch (err) {
+      gesture.lastInferMs = performance.now() - t0;
+      gesture.failures++;
+      gesture.tasksError = '运行中推理失败：' + shortErr(err);
+      if (gesture.failures >= 3) {
+        updateInferDiag(false);
+        rebuildClassic(token);
+        return;
+      }
+    }
+    updateInferDiag(false);
+    gesture.busy = false;
+    gesture.nextFrameAt = t0 + 70;
+    scheduleInference(token);
+    return;
+  }
   gesture.hands.send({ image: video }).then(function () {
     gesture.lastInferMs = performance.now() - t0;
     updateInferDiag(false);
@@ -2099,16 +2336,18 @@ function trySendFrame(token) {
       /* Keep the lock held while rebuilding so nothing sends to a closed model. */
       try { gesture.hands.close(); } catch (e) {}
       gesture.hands = null;
-      setDiag('model', 'pending', '重建中', '识别连续失败，正在重建为轻量模型…');
+      gesture.engine = null;
+      setDiag('model', 'pending', '重建中', '经典版识别连续失败，正在重建为轻量模型…');
       initHands(0, gesture.cdn).catch(function () {
         return initHands(0, gesture.cdn ? 0 : 1);
       }).then(function (lite) {
         if (token !== gesture.token) { try { lite.close(); } catch (e) {} return; }
         gesture.hands = lite;
+        gesture.engine = 'classic';
         gesture.busy = false;
         gesture.lastSentTime = -1;
-        setDiag('model', 'ok', '已启动', '已切换轻量识别模型。');
-        showGesturePanel('已切换轻量识别模型', '张手散开，握拳聚合，移动手旋转。', { autoHide: 2200 });
+        setDiag('model', 'ok', '已启动', '已切换经典版轻量识别模型。');
+        showGesturePanel('已切换经典版轻量模型', '张开手掌散开成颗粒，握拳聚合成树，左右移动手旋转。', { autoHide: 2200 });
         scheduleInference(token);
       }).catch(function () {
         gesture.busy = false;
@@ -2167,7 +2406,9 @@ function stopGesture(announce) {
   btnGesture.classList.remove('on');
   btnGesture.setAttribute('aria-pressed', 'false');
   setDiag('stream', 'idle', '已释放', '摄像头已关闭并释放。');
+  setDiag('engine', 'idle', '未启动', '优先 MediaPipe Tasks Vision（直接识别张手 / 握拳）。');
   setDiag('landmarks', 'idle', '0', '手势已停止。');
+  setDiag('classify', 'idle', '未识别', '张开手掌散开成颗粒，握拳聚合成树。');
   setDiag('frame', 'idle', '已停止', '手势已停止，不再监测视频帧。');
   updateInferDiag(true);
   updateSeenDiag();
@@ -2177,47 +2418,129 @@ function stopGesture(announce) {
   } else hideGesturePanel();
 }
 function dist2(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy); }
-function onHandResults(results) {
+var GESTURE_LABEL = {
+  Open_Palm: 'Open_Palm · 张开手掌',
+  Closed_Fist: 'Closed_Fist · 握拳'
+};
+/* Throttled diag writes for the two fast-changing gates. */
+function setHandDiag(key, lmState, lmBadge, lmDetail, clState, clBadge, clDetail) {
+  var now = performance.now();
+  if (gesture.diagKey === key && now - gesture.diagAt < 400) return;
+  gesture.diagKey = key;
+  gesture.diagAt = now;
+  setDiag('landmarks', lmState, lmBadge, lmDetail);
+  setDiag('classify', clState, clBadge, clDetail);
+}
+/* Unified hand handling for both engines.
+   name: 'Open_Palm' | 'Closed_Fist' | null; rawName: classifier's top label.
+   Open_Palm -> scatter into particles; Closed_Fist -> gather into the tree.
+   A switch needs score >= 0.65, 3 consecutive frames, >= 250 ms stable,
+   600 ms cooldown, and fires only once per presented gesture (latched
+   until the gesture is lost for > 500 ms or the opposite gesture wins).
+   No hand / unclassified hand never triggers a switch. */
+function handleHand(lm, name, score, rawName) {
   gesture.resultsCount++;
   updateInferDiag(false);
-  var lm = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
-  if (lm) {
-    gesture.lastSeenAt = Date.now();
-    updateSeenDiag();
-    if (!diagState.landmarks || diagState.landmarks.badge !== '21 个关键点')
-      setDiag('landmarks', 'ok', '21 个关键点', '已检测到手部，张手散开、握拳聚合、移动手旋转。');
-  } else if (gesture.on && (!diagState.landmarks || diagState.landmarks.badge !== '0 · 未检测到')) {
-    setDiag('landmarks', 'pending', '0 · 未检测到', '暂未检测到手，把一只手放进摄像头画面中央试试。');
-  }
-  if (!lm) {
+  var now = performance.now();
+  if (!lm || !lm.length) {
+    setHandDiag('nohand',
+      'pending', '0 · 未检测到',
+      'landmarks = 0：没检测到手。把一只手放进摄像头画面中央，手掌正对镜头、五指手腕完整入画。',
+      'idle', '无手', '没检测到手，不会触发散开 / 聚合。');
     gesture.rotVel *= 0.6; gesture.pitchVel *= 0.6;
     gesture.candidate = null; gesture.candidateCount = 0;
+    gesture.centerX = null; gesture.centerY = null;
+    if (gesture.latched && !gesture.lostSince) gesture.lostSince = now;
+    if (gesture.lostSince && now - gesture.lostSince > 500) {
+      gesture.latched = null; gesture.lostSince = 0;
+    }
     drawSkeleton(null);
     return;
   }
+  gesture.lastSeenAt = Date.now();
+  updateSeenDiag();
   drawSkeleton(lm);
+  /* Palm centre (wrist + finger bases), smoothed, drives rotation. */
+  var cx = (lm[0].x + lm[5].x + lm[9].x + lm[13].x + lm[17].x) / 5;
+  var cy = (lm[0].y + lm[5].y + lm[9].y + lm[13].y + lm[17].y) / 5;
+  gesture.centerX = gesture.centerX === null ? cx : gesture.centerX + (cx - gesture.centerX) * 0.35;
+  gesture.centerY = gesture.centerY === null ? cy : gesture.centerY + (cy - gesture.centerY) * 0.35;
+  var dx = 0.5 - gesture.centerX, dy = 0.5 - gesture.centerY;
+  var targetRot = Math.abs(dx) > 0.06 ? clamp(dx * 2.2, -1.1, 1.1) : 0;
+  var targetPitch = Math.abs(dy) > 0.07 ? clamp(dy * 1.4, -0.8, 0.8) : 0;
+  gesture.rotVel += (targetRot - gesture.rotVel) * 0.3;
+  gesture.pitchVel += (targetPitch - gesture.pitchVel) * 0.3;
+  if (Math.abs(gesture.rotVel) > 0.05) userInteracted = true;
+
+  var valid = !!name && score >= 0.65;
+  if (!valid) {
+    var why;
+    if (!rawName || rawName === 'None')
+      why = '已检测到手（21 个关键点），但分类为 None：张开五指（散开颗粒）或握紧拳头（聚合成树），保持约半秒。';
+    else if (name)
+      why = '已检测到手，分类为 ' + GESTURE_LABEL[name] + '，但置信度 ' + score.toFixed(2) +
+        ' 不足 0.65：手掌正对镜头、光线均匀些再保持半秒。';
+    else
+      why = '已检测到手（21 个关键点），当前分类 ' + rawName + '（置信度 ' + score.toFixed(2) +
+        '）不是张手 / 握拳，不会触发切换。';
+    setHandDiag('unclassified:' + (rawName || 'None'),
+      'ok', '21 个关键点', '已检测到手部 21 个关键点，左右移动手可旋转。',
+      'pending', (!rawName || rawName === 'None') ? 'None · 未分类' : rawName, why);
+    gesture.candidate = null; gesture.candidateCount = 0;
+    if (gesture.latched && !gesture.lostSince) gesture.lostSince = now;
+    if (gesture.lostSince && now - gesture.lostSince > 500) {
+      gesture.latched = null; gesture.lostSince = 0;
+    }
+    return;
+  }
+  gesture.lostSince = 0;
+  setHandDiag('gesture:' + name,
+    'ok', '21 个关键点', '已检测到手部 21 个关键点，左右移动手可旋转。',
+    'ok', GESTURE_LABEL[name],
+    '已识别 ' + GESTURE_LABEL[name] + '，置信度 ' + score.toFixed(2) + ' → ' +
+    (name === 'Open_Palm' ? '散开成颗粒星尘。' : '聚合成圣诞树。'));
+  if (!openingDone || gesture.latched === name) {
+    gesture.candidate = null; gesture.candidateCount = 0;
+    return;
+  }
+  if (gesture.candidate === name) gesture.candidateCount++;
+  else {
+    gesture.candidate = name;
+    gesture.candidateCount = 1;
+    gesture.candidateSince = now;
+  }
+  if (gesture.candidateCount >= 3 && now - gesture.candidateSince >= 250 &&
+      now - gesture.lastSwitch >= 600) {
+    var want = name === 'Closed_Fist';
+    gesture.latched = name;
+    gesture.candidate = null; gesture.candidateCount = 0;
+    if (want !== formed) {
+      setFormed(want);
+      gesture.lastSwitch = now;
+      toast(want ? '握拳 · 聚合成树' : '张开手掌 · 星尘散开');
+    }
+  }
+}
+/* Tasks Vision result: gestures[0][0] is the top category for hand 0. */
+function onTasksResult(result) {
+  var lm = result && result.landmarks && result.landmarks[0];
+  var cat = result && result.gestures && result.gestures[0] && result.gestures[0][0];
+  var rawName = cat && cat.categoryName ? cat.categoryName : 'None';
+  var name = (rawName === 'Open_Palm' || rawName === 'Closed_Fist') ? rawName : null;
+  handleHand(lm && lm.length ? lm : null, name, cat ? (cat.score || 0) : 0, rawName);
+}
+/* Classic Hands fallback result: infer open/fist from finger extension. */
+function onHandResults(results) {
+  var lm = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
+  if (!lm) { handleHand(null, null, 0, 'None'); return; }
   var wrist = lm[0];
   var fingers = [[8, 6], [12, 10], [16, 14], [20, 18]];
   var extended = 0;
   fingers.forEach(function (f) {
     if (dist2(lm[f[0]], wrist) > dist2(lm[f[1]], wrist) * 1.12) extended++;
   });
-  var name = extended >= 3 ? 'CHAOS' : (extended <= 1 ? 'FORMED' : null);
-  if (name && openingDone) {
-    if (gesture.candidate === name) gesture.candidateCount++;
-    else { gesture.candidate = name; gesture.candidateCount = 1; }
-    var now = performance.now();
-    if (gesture.candidateCount >= 2 && now - gesture.lastSwitch > 700) {
-      var want = name === 'FORMED';
-      if (want !== formed) { setFormed(want); gesture.lastSwitch = now; }
-    }
-  } else { gesture.candidate = null; gesture.candidateCount = 0; }
-  var dx = 0.5 - wrist.x, dy = 0.5 - wrist.y;
-  var targetRot = Math.abs(dx) > 0.07 ? dx * 2.4 : 0;
-  var targetPitch = Math.abs(dy) > 0.07 ? dy * 1.5 : 0;
-  gesture.rotVel += (targetRot - gesture.rotVel) * 0.35;
-  gesture.pitchVel += (targetPitch - gesture.pitchVel) * 0.35;
-  if (Math.abs(gesture.rotVel) > 0.05) userInteracted = true;
+  var name = extended >= 3 ? 'Open_Palm' : (extended <= 1 ? 'Closed_Fist' : null);
+  handleHand(lm, name, name ? 1 : 0, name || 'None');
 }
 function drawSkeleton(lm) {
   var canvas = $('camCanvas'), g = canvas.getContext('2d');
