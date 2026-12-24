@@ -209,12 +209,20 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
 @keyframes pulse{0%,100%{transform:scale(.86) rotate(0deg);opacity:.55}50%{transform:scale(1.12) rotate(20deg);opacity:1}}
 #fallback{position:fixed;inset:0;z-index:80;display:none;align-items:center;justify-content:center;padding:30px;text-align:center;
   background:#04070d;color:#e8edf2;line-height:1.9;font-family:"Songti SC","STSong",serif;font-size:15px}
-#camWrap{position:fixed;right:14px;z-index:15;width:104px;aspect-ratio:4/3;pointer-events:none;
-  top:calc(150px + env(safe-area-inset-top,0px));border:1px solid rgba(210,177,123,.5);border-radius:12px;
+#camWrap{position:fixed;right:14px;z-index:15;width:120px;aspect-ratio:3/4;pointer-events:none;
+  top:calc(164px + env(safe-area-inset-top,0px));border:1px solid rgba(210,177,123,.5);border-radius:12px;
   overflow:hidden;background:#000;display:none;box-shadow:0 10px 34px rgba(0,0,0,.6)}
 #camWrap.show{display:block}
+/* Preview is mirrored for intuition; the model always receives the raw video. */
 #camWrap video,#camWrap canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
 #camWrap video{opacity:.85}
+.camGuide{position:absolute;inset:13% 15%;z-index:1;border:1.5px dashed rgba(236,217,174,.75);
+  border-radius:12px;pointer-events:none}
+.camGuide span{position:absolute;left:50%;top:5px;transform:translateX(-50%);white-space:nowrap;
+  font-size:9px;letter-spacing:.24em;text-indent:.24em;color:#f4e7c8;text-shadow:0 1px 4px #000}
+.gpTips{margin:11px 0 0;padding:10px 12px;border-radius:12px;background:rgba(210,177,123,.08);
+  border:1px solid rgba(210,177,123,.22);font-family:"Songti SC","STSong",serif;font-size:12px;
+  line-height:1.8;color:rgba(240,227,196,.88);letter-spacing:.04em}
 #camTag{position:absolute;left:6px;bottom:5px;z-index:2;font-size:8px;letter-spacing:.28em;color:#ecd9ae;text-shadow:0 1px 4px #000}
 @media(prefers-reduced-motion:reduce){.sheet,#toast,#hint{transition:none}}
 </style>
@@ -234,7 +242,8 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
 
 <div id="camWrap" aria-hidden="true">
   <video id="camVideo" playsinline muted autoplay></video>
-  <canvas id="camCanvas" width="320" height="240"></canvas>
+  <canvas id="camCanvas" width="360" height="480"></canvas>
+  <div class="camGuide"><span>手放框内</span></div>
   <span id="camTag">AI VISION</span>
 </div>
 
@@ -348,6 +357,7 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
     <button id="gpClose" type="button" aria-label="关闭手势面板">&#10005;</button></div>
   <p id="gpStatus"></p>
   <p id="gpGuide"></p>
+  <p class="gpTips">识别小技巧：手掌正对镜头，五指和手腕完整入画，手约占画面宽度的 20–35%；光线均匀、不要背光；动作放慢，别快速挥手。</p>
   <ul id="diagList">
     <li data-gate="secure" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">安全上下文</div><div class="dgDetail">待检测</div></div>
@@ -367,6 +377,15 @@ input[type=range]{width:148px;accent-color:#d2b17b;height:32px}
     <li data-gate="landmarks" data-state="idle"><span class="dgDot"></span>
       <div class="dgMain"><div class="dgName">手部关键点</div><div class="dgDetail">等待模型启动</div></div>
       <span class="dgBadge">0</span></li>
+    <li data-gate="infer" data-state="idle"><span class="dgDot"></span>
+      <div class="dgMain"><div class="dgName">推理回调</div><div class="dgDetail">等待模型回调</div></div>
+      <span class="dgBadge">0 次</span></li>
+    <li data-gate="seen" data-state="idle"><span class="dgDot"></span>
+      <div class="dgMain"><div class="dgName">最近成功识别</div><div class="dgDetail">尚未识别到手</div></div>
+      <span class="dgBadge">未识别</span></li>
+    <li data-gate="frame" data-state="idle"><span class="dgDot"></span>
+      <div class="dgMain"><div class="dgName">视频帧推进</div><div class="dgDetail">等待视频流</div></div>
+      <span class="dgBadge">待检测</span></li>
   </ul>
   <div class="gpActions">
     <button id="gpStart" type="button">开启摄像头手势</button>
@@ -1622,7 +1641,10 @@ function stopMusic() {
 var gesture = {
   on: false, starting: false, hands: null, stream: null, token: 0,
   rotVel: 0, pitchVel: 0, lastSwitch: 0, candidate: null, candidateCount: 0,
-  busy: false, failures: 0, complexity: 1, cdn: 0, lastError: ''
+  busy: false, failures: 0, complexity: 1, cdn: 0, lastError: '',
+  paused: false, resultsCount: 0, lastInferMs: null, lastSeenAt: 0,
+  lastSentTime: -1, lastTimeValue: -1, lastAdvanceAt: 0, frozen: false,
+  framePending: false, watchTimer: null, lastInferDiagAt: 0, nextFrameAt: 0
 };
 var btnGesture = $('btnGesture');
 var HAND_CONNECTIONS = [
@@ -1662,6 +1684,37 @@ function setDiag(gate, state, badge, detail) {
   li.setAttribute('data-state', state);
   li.querySelector('.dgBadge').textContent = badge;
   li.querySelector('.dgDetail').textContent = detail;
+}
+function fmtClock(ts) {
+  if (!ts) return '尚未识别';
+  var d = new Date(ts), p = function (n) { return (n < 10 ? '0' : '') + n; };
+  return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function updateInferDiag(force) {
+  var now = performance.now();
+  if (!force && now - gesture.lastInferDiagAt < 250) return;
+  gesture.lastInferDiagAt = now;
+  setDiag('infer', gesture.resultsCount > 0 ? 'ok' : 'idle',
+    gesture.resultsCount + ' 次',
+    'onResults 已回调 ' + gesture.resultsCount + ' 次' +
+    (gesture.lastInferMs == null ? '，最近推理耗时待测。'
+      : '，最近一次推理耗时约 ' + Math.round(gesture.lastInferMs) + ' ms。'));
+}
+function updateSeenDiag() {
+  if (gesture.lastSeenAt)
+    setDiag('seen', 'ok', fmtClock(gesture.lastSeenAt),
+      '最近一次成功识别到手的时间是 ' + fmtClock(gesture.lastSeenAt) + '。');
+  else
+    setDiag('seen', 'idle', '未识别', '尚未识别到手。手掌正对镜头、五指手腕完整入画试试。');
+}
+function resetGestureStats() {
+  gesture.resultsCount = 0; gesture.lastInferMs = null; gesture.lastSeenAt = 0;
+  gesture.lastSentTime = -1; gesture.lastTimeValue = -1;
+  gesture.lastAdvanceAt = performance.now(); gesture.frozen = false;
+  gesture.framePending = false; gesture.lastInferDiagAt = 0; gesture.nextFrameAt = 0;
+  updateInferDiag(true);
+  updateSeenDiag();
+  setDiag('frame', 'idle', '待检测', '等待视频流，启动后监测 currentTime 是否递增。');
 }
 function applyPermState(state) {
   if (state === 'granted') setDiag('perm', 'ok', 'granted · 已授权', '浏览器已允许本页使用摄像头。');
@@ -1735,6 +1788,8 @@ function gestureErrorInfo(err) {
   };
 }
 function cleanupGestureMedia() {
+  clearInterval(gesture.watchTimer); gesture.watchTimer = null;
+  gesture.framePending = false; gesture.frozen = false;
   if (gesture.stream) gesture.stream.getTracks().forEach(function (tr) { tr.stop(); });
   gesture.stream = null;
   var video = $('camVideo');
@@ -1806,7 +1861,9 @@ function initHands(complexity, cdnIndex) {
     var hands = new window.Hands({
       locateFile: function (file) { return base + file; }
     });
-    hands.setOptions({ maxNumHands: 1, modelComplexity: complexity, minDetectionConfidence: 0.6, minTrackingConfidence: 0.6 });
+    /* Full model (complexity 1) with a lower bar: 0.6 missed hands in dim
+       evening light on device. */
+    hands.setOptions({ maxNumHands: 1, modelComplexity: complexity, minDetectionConfidence: 0.4, minTrackingConfidence: 0.5 });
     hands.onResults(onHandResults);
     return hands;
   }).catch(function (err) {
@@ -1864,6 +1921,7 @@ function beginGesture() {
   gesture.starting = true;
   gesture.failures = 0;
   gesture.complexity = 1;
+  resetGestureStats();
   btnGesture.classList.add('on');
   var token = ++gesture.token;
   setDiag('stream', 'pending', '申请中', '正在向浏览器申请摄像头…');
@@ -1900,8 +1958,10 @@ function beginGesture() {
     gesture.on = true;
     gesture.starting = false;
     btnGesture.setAttribute('aria-pressed', 'true');
-    showGesturePanel('手势控制已启动', '张手散开，握拳聚合，移动手旋转。把手放进右上角画面里试试，关键点会变成 21。', { stop: true, autoHide: 3400 });
-    inferenceLoop(token);
+    showGesturePanel('手势控制已启动', '张手散开，握拳聚合，移动手旋转。手掌正对镜头放进右上角引导框，五指手腕完整入画，关键点会变成 21。', { stop: true, autoHide: 3400 });
+    gesture.lastAdvanceAt = performance.now();
+    startFrameWatch(token);
+    scheduleInference(token);
   }).catch(function (err) {
     failGesture(token, err);
   });
@@ -1926,6 +1986,8 @@ function diagLine(name, gate) {
 }
 function copyDiagReport() {
   runPassiveDiag();
+  updateInferDiag(true);
+  updateSeenDiag();
   var lines = [
     '星尘圣诞树 · 手势诊断报告',
     '时间：' + new Date().toLocaleString(),
@@ -1935,6 +1997,9 @@ function copyDiagReport() {
     diagLine('视频流出画', 'stream'),
     diagLine('手势识别模型', 'model'),
     diagLine('手部关键点', 'landmarks'),
+    diagLine('推理回调', 'infer'),
+    diagLine('最近成功识别', 'seen'),
+    diagLine('视频帧推进', 'frame'),
     '倾斜控制：' + (tilt.on ? '已开启' : '未开启'),
     '最近错误：' + (gesture.lastError || '无'),
     '浏览器：' + navigator.userAgent
@@ -1980,36 +2045,117 @@ document.addEventListener('visibilitychange', function () {
   }
 });
 window.addEventListener('pagehide', function () { stopGesture(false); });
-function inferenceLoop(token) {
+/* Single-flight inference: at most one hands.send() is ever in flight.
+   Frames follow the camera via requestVideoFrameCallback where available,
+   otherwise a throttled rAF check; the next frame is only sent after the
+   previous send settles, and never for a frame already sent. Paused,
+   backgrounded or frozen video (currentTime not advancing) sends nothing. */
+function scheduleInference(token) {
+  if (!gesture.on || token !== gesture.token || gesture.framePending) return;
+  var video = $('camVideo');
+  gesture.framePending = true;
+  if (video.requestVideoFrameCallback) {
+    video.requestVideoFrameCallback(function () {
+      if (token !== gesture.token) return;
+      gesture.framePending = false;
+      trySendFrame(token);
+    });
+  } else {
+    var tick = function (now) {
+      if (token !== gesture.token) return;
+      if (now < gesture.nextFrameAt) { requestAnimationFrame(tick); return; }
+      gesture.framePending = false;
+      trySendFrame(token);
+    };
+    requestAnimationFrame(tick);
+  }
+}
+function trySendFrame(token) {
   if (!gesture.on || token !== gesture.token) return;
   var video = $('camVideo');
-  var next = function () { setTimeout(function () { inferenceLoop(token); }, 90); };
-  if (document.hidden || gesture.paused || gesture.busy || !gesture.hands || video.readyState < 2) { next(); return; }
+  if (document.hidden || gesture.paused || video.paused || gesture.busy ||
+      !gesture.hands || video.readyState < 2 ||
+      video.currentTime === gesture.lastSentTime) {
+    gesture.nextFrameAt = performance.now() + 66;
+    scheduleInference(token);
+    return;
+  }
   gesture.busy = true;
+  gesture.lastSentTime = video.currentTime;
+  var t0 = performance.now();
+  /* Raw video goes to the model; only the preview is mirrored in CSS. */
   gesture.hands.send({ image: video }).then(function () {
-    gesture.busy = false; gesture.failures = 0; next();
+    gesture.lastInferMs = performance.now() - t0;
+    updateInferDiag(false);
+    gesture.busy = false; gesture.failures = 0;
+    gesture.nextFrameAt = performance.now() + 33;
+    scheduleInference(token);
   }).catch(function () {
-    gesture.busy = false;
+    gesture.lastInferMs = performance.now() - t0;
+    updateInferDiag(false);
     gesture.failures++;
     if (gesture.failures >= 3 && gesture.complexity === 1) {
       gesture.complexity = 0; gesture.failures = 0;
+      /* Keep the lock held while rebuilding so nothing sends to a closed model. */
       try { gesture.hands.close(); } catch (e) {}
+      gesture.hands = null;
       setDiag('model', 'pending', '重建中', '识别连续失败，正在重建为轻量模型…');
       initHands(0, gesture.cdn).catch(function () {
         return initHands(0, gesture.cdn ? 0 : 1);
       }).then(function (lite) {
         if (token !== gesture.token) { try { lite.close(); } catch (e) {} return; }
         gesture.hands = lite;
+        gesture.busy = false;
+        gesture.lastSentTime = -1;
         setDiag('model', 'ok', '已启动', '已切换轻量识别模型。');
         showGesturePanel('已切换轻量识别模型', '张手散开，握拳聚合，移动手旋转。', { autoHide: 2200 });
-        next();
+        scheduleInference(token);
       }).catch(function () {
+        gesture.busy = false;
         failGesture(token, namedError('ModelError'));
       });
     } else if (gesture.failures >= 3) {
+      gesture.busy = false;
       failGesture(token, namedError('ModelError'));
-    } else next();
+    } else {
+      gesture.busy = false;
+      gesture.nextFrameAt = performance.now() + 66;
+      scheduleInference(token);
+    }
   });
+}
+/* Watchdog: reports whether currentTime keeps advancing, flags a frozen
+   picture, and revives scheduling if a frame callback was ever lost. */
+function startFrameWatch(token) {
+  clearInterval(gesture.watchTimer);
+  gesture.watchTimer = setInterval(function () {
+    if (!gesture.on || token !== gesture.token) {
+      clearInterval(gesture.watchTimer); gesture.watchTimer = null; return;
+    }
+    var video = $('camVideo');
+    var now = performance.now();
+    if (document.hidden || gesture.paused || video.paused) {
+      if (!gesture.frozen) {
+        gesture.frozen = true;
+        setDiag('frame', 'pending', '画面冻结',
+          '视频已暂停或页面在后台，已停止发送推理帧；回到前台后自动恢复。');
+      }
+      return;
+    }
+    var ct = video.currentTime;
+    if (ct > gesture.lastTimeValue + 0.001) {
+      gesture.lastTimeValue = ct;
+      gesture.lastAdvanceAt = now;
+      gesture.frozen = false;
+      setDiag('frame', 'ok', '递增中',
+        'currentTime ' + ct.toFixed(2) + 's，画面在正常推进。');
+    } else if (now - gesture.lastAdvanceAt > 1500 && !gesture.frozen) {
+      gesture.frozen = true;
+      setDiag('frame', 'fail', '画面冻结',
+        'currentTime 停在 ' + ct.toFixed(2) + 's 不再递增，已停止发送推理帧。检查摄像头是否被遮挡或被其他应用占用。');
+    }
+    if (!gesture.busy && !gesture.framePending) scheduleInference(token);
+  }, 500);
 }
 function stopGesture(announce) {
   gesture.token++;
@@ -2022,6 +2168,9 @@ function stopGesture(announce) {
   btnGesture.setAttribute('aria-pressed', 'false');
   setDiag('stream', 'idle', '已释放', '摄像头已关闭并释放。');
   setDiag('landmarks', 'idle', '0', '手势已停止。');
+  setDiag('frame', 'idle', '已停止', '手势已停止，不再监测视频帧。');
+  updateInferDiag(true);
+  updateSeenDiag();
   if (announce) {
     showGesturePanel('手势已关闭，摄像头已释放', '需要时点下面按钮重新开启；倾斜控制和触摸拖动不受影响。',
       { start: true, startLabel: '重新开启摄像头手势' });
@@ -2029,8 +2178,12 @@ function stopGesture(announce) {
 }
 function dist2(a, b) { var dx = a.x - b.x, dy = a.y - b.y; return Math.sqrt(dx * dx + dy * dy); }
 function onHandResults(results) {
+  gesture.resultsCount++;
+  updateInferDiag(false);
   var lm = results && results.multiHandLandmarks && results.multiHandLandmarks[0];
   if (lm) {
+    gesture.lastSeenAt = Date.now();
+    updateSeenDiag();
     if (!diagState.landmarks || diagState.landmarks.badge !== '21 个关键点')
       setDiag('landmarks', 'ok', '21 个关键点', '已检测到手部，张手散开、握拳聚合、移动手旋转。');
   } else if (gesture.on && (!diagState.landmarks || diagState.landmarks.badge !== '0 · 未检测到')) {
